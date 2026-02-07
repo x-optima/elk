@@ -1,0 +1,58 @@
+#Запускаем ansible-playbook -i hosts.ini playbook_change_cluster_name.yml --ask-vault-pass
+---
+- name: Замена cluster_name ES
+  hosts: servers
+  gather_facts: true
+  vars:
+    ansible_ssh_user: yc-user
+  become: yes
+  
+  tasks:
+    - name: Генерируем случайное имя кластера
+      set_fact:
+        cluster_name: "elk-{{ ansible_hostname }}-{{ ansible_date_time.epoch | int % 100000000 }}"
+
+    - name: Показываем новый cluster_name
+      debug:
+        msg: "Новый cluster_name: {{ cluster_name }}"
+
+    - name: Останавливаем старый ES контейнер
+      docker_container:
+        name: elasticsearch
+        state: absent
+
+    - name: Запускаем ES с нновым cluster_name
+      docker_container:
+        name: elasticsearch
+        image: "docker.elastic.co/elasticsearch/elasticsearch:8.15.0"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        ports:
+          - "9200:9200"
+        volumes:
+          - /opt/elasticsearch/data:/usr/share/elasticsearch/data:rw
+        env:
+          discovery.type: "single-node"
+          xpack.security.enabled: "false"
+          cluster.name: "{{ cluster_name }}"
+          ES_JAVA_OPTS: "-Xms1g -Xmx1g"
+        memory: 2g
+
+    - name: Ждем готовности ES
+      wait_for:
+        port: 9200
+        host: localhost
+        delay: 30
+        timeout: 180
+
+    - name: Получаем статус кластера
+      shell: curl -s -X GET 'localhost:9200/_cluster/health?pretty'
+      register: cluster_check
+      changed_when: false
+
+    - name: Результат
+      debug:
+        var: cluster_check.stdout
+

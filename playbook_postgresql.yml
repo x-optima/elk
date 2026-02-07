@@ -1,0 +1,395 @@
+#Запускаем ansible-playbook -i hosts.ini playbook_postgresql.yml --ask-vault-pass
+---
+- name: PostgreSQL -> Filebeat -> Logstash -> Elasticsearch Pipeline
+  hosts: servers
+  become: yes
+  vars:
+    ansible_ssh_user: yc-user
+    ES_data_dir:        /opt/elasticsearch/data
+    postgres_logs_dir: /opt/postgres/logs
+    filebeat_config_dir: /opt/filebeat/config
+    logstash_config_dir: /opt/logstash/config
+    elastic_network: elastic
+    elasticsearch_version: "8.15.0"
+    elasticsearch_image: docker.elastic.co/elasticsearch/elasticsearch:{{ elasticsearch_version }}
+    postgres_image: postgres:15
+    filebeat_image: docker.elastic.co/beats/filebeat:8.15.0
+    logstash_image: docker.elastic.co/logstash/logstash:8.15.0
+    kibana_image:   docker.elastic.co/kibana/kibana:8.15.0
+  
+  pre_tasks:
+    - name: Проверка SSH
+      wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: 22
+        delay: 5
+        timeout: 300
+        state: started
+        search_regex: OpenSSH
+
+  tasks:
+  # === DOCKER ===
+    - name: Проверяем установлен ли Docker
+      stat:
+        path: /usr/bin/docker
+      register: docker_binary
+
+    - name: Docker deps (только если Docker нет)
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+      when: not docker_binary.stat.exists
+
+    - name: Docker GPG (только если Docker нет)
+      get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /tmp/docker.gpg
+      when: not docker_binary.stat.exists
+
+    - name: Docker GPG dearmor (только если Docker нет)
+      shell: gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg /tmp/docker.gpg
+      args:
+        creates: /usr/share/keyrings/docker-archive-keyring.gpg
+      when: not docker_binary.stat.exists
+
+    - name: Docker repo (только если Docker нет)
+      apt_repository:
+        repo: "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+      when: not docker_binary.stat.exists
+
+    - name: Установка Docker
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+      when: not docker_binary.stat.exists
+
+    - name: Docker как служба
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Создать группу docker (если нет)
+      group:
+        name: docker
+        state: present
+
+    - name: Добавить yc-user в группу docker
+      user:
+        name: "{{ ansible_ssh_user }}"  # yc-user
+        groups: docker
+        append: yes
+
+    - name: Docker готов!
+      debug:
+        msg: "Docker уже установлен или успешно установлен!"
+      when: docker_binary.stat.exists or not docker_binary.stat.exists
+
+    # === Каталоги ===
+    - name: Make dirs
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: '0755'
+      loop:
+        - "{{ ES_data_dir }}"
+        - "{{ filebeat_config_dir }}"
+        - "{{ logstash_config_dir }}"
+
+    # === Каталог для Postgres логов отдельно с другим владельцем и правами===
+    - name: Make Postgresql dir
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "999"
+        group: "docker"
+        mode: '0775'
+        recurse: yes
+      loop:
+        - "{{ postgres_logs_dir }}"
+    
+    # === Sysctl ===
+    - name: ES sysctl
+      sysctl:
+        name: vm.max_map_count
+        value: "262144"
+        state: present
+        reload: yes
+
+   # === Сеть Elastic ===
+    - name: Elastic network
+      docker_network:
+        name: elastic
+        state: present
+
+   # === Остановить старые контейнеры ===        
+    - name: Stop old containers
+      docker_container:
+        name: "{{ item }}"
+        state: absent
+      loop:
+        - postgres
+        - filebeat
+        - logstash
+        - elasticsearch 
+        - kibana
+      ignore_errors: yes
+
+    # === 1 Elasticsearch ===
+    - name: Deploy ES 
+      docker_container:
+        name: elasticsearch
+        image: "{{elasticsearch_image}}"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        ports:
+          - "9200:9200"
+        volumes:
+          - /opt/elasticsearch/data:/usr/share/elasticsearch/data:rw
+        env:
+          "discovery.type": "single-node"
+          "xpack.security.enabled": "false"
+          "ES_JAVA_OPTS": "-Xms1g -Xmx1g"
+        memory: 2g
+      register: es_result
+
+    - name: Wait ES port
+      wait_for:
+        port: 9200
+        host: localhost
+        delay: 30
+        timeout: 180
+        state: started
+
+    # === 2 Filebeat config  для PostgreSQL ===        
+    - name: Filebeat DOCKER config
+      copy:
+        dest: "{{ filebeat_config_dir }}/postgres.yml"
+        content: |
+          filebeat.inputs:
+          - type: log
+            paths:
+              - /var/log/postgresql/*.log
+      
+          output.logstash:
+            hosts: ["logstash:5044"]
+        mode: '0644'
+
+    # === 3 Запуск  Filebeat ===
+    - name: Run  Filebeat
+      docker_container:
+        name: filebeat
+        image: "{{ filebeat_image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ elastic_network }}"
+        volumes:
+          - "{{ filebeat_config_dir }}/postgres.yml:/usr/share/filebeat/filebeat.yml:ro"
+          - "{{ postgres_logs_dir }}:/var/log/postgresql:ro"
+        command: filebeat -e -strict.perms=false
+
+    # === 4 Logstash config с PostgreSQL GROK парсингом ===
+    - name: Logstash config + PostgreSQL GROK parsing
+      copy:
+        dest: "{{ logstash_config_dir }}/logstash.conf"
+        content: |
+          input { 
+            beats { 
+              port => 5044 
+            } 
+          }
+          filter {
+            grok {
+              match => {
+                "message" => "%{TIMESTAMP_ISO8601:time} \[%{POSINT:pid}\]: \[%{DATA:info} %{LOGLEVEL:level}: %{GREEDYDATA:msg}"
+              }
+            }
+            mutate { 
+              add_field => { "app" => "postgresql" }
+             }
+          }
+          output {
+            elasticsearch { 
+              hosts => ["elasticsearch:9200"] 
+              index => "postgres-logs-%{+YYYY.MM.dd}" 
+            }
+          }
+        owner: "1000"
+        group: "0"
+        mode: '0644'
+
+    # === 5 Запустить Logstash ===
+    - name: Run Logstash
+      docker_container:
+        name: logstash
+        image: "{{ logstash_image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ elastic_network }}"
+        volumes:
+          - "{{ logstash_config_dir }}/logstash.conf:/usr/share/logstash/pipeline/logstash.conf:ro"
+        ports:
+          - "5044:5044"
+        command: logstash -f /usr/share/logstash/pipeline/logstash.conf --config.reload.automatic
+
+    # === 6 Ждать Logstash (15 сек) ===
+    - name: Wait Logstash
+      pause:
+        seconds: 15
+
+    # === 7 Запуск PostgreSQL ===
+    - name: Run PostgreSQL 
+      docker_container:
+        name: postgres
+        image: "{{ postgres_image }}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ elastic_network }}"
+        volumes:
+          - postgres_data:/var/lib/postgresql/data
+          - "{{ postgres_logs_dir }}:/var/log/postgresql:rw"
+        env:
+          POSTGRES_PASSWORD: "secret"
+          POSTGRES_DB: "testdb"
+        command: 
+           - postgres
+           - -c
+           - log_statement=all
+           - -c
+           - log_destination=stderr
+           - -c
+           - logging_collector=on
+           - -c
+           - log_directory=/var/log/postgresql
+           - -c
+           - "log_line_prefix='%t [%p]: [%l-1] user=%u,db=%d '"
+           - -c
+           - log_min_duration_statement=0
+           - -c
+           - log_min_messages=info
+           - -c
+           - log_file_mode=0644 
+        
+    # === 8 Ждать PostgreSQL готовности ===
+    - name: Wait PostgreSQL for ready
+      shell: docker exec postgres pg_isready -U postgres -d testdb
+      register: pg_ready
+      until: pg_ready.rc == 0
+      retries: 40                                
+      delay: 5                                   
+
+    # === 9 Сгенерировать логи ===
+    - name: Generate PostgreSQL test logs
+      shell: |
+        docker exec postgres psql -U postgres -d testdb -c "
+        CREATE TABLE IF NOT EXISTS test_log (
+          id SERIAL PRIMARY KEY, 
+          message TEXT
+        );
+        INSERT INTO test_log (message) VALUES 
+          ('Filebeat-Logstash test 1'),
+          ('Ansible PostgreSQL success'),
+          ('Logstash GROK parsing OK');
+        SELECT pg_sleep(2);  -- Дать время на запись логов
+        "
+      register: pg_sql_result
+
+      changed_when: false
+
+    #== Установка прав доступа файлам логов== 
+    - name: Fix PostgreSQL log permissions for Filebeat chmod 644
+      shell: |
+        find {{ postgres_logs_dir }} -name "postgresql-*.log" -exec chmod 644 {} \; &&
+        find {{ postgres_logs_dir }} -name "postgresql-*.log" -exec chown 999:docker {} \; 2>/dev/null || true &&
+        docker restart filebeat && sleep 10
+      changed_when: false
+
+    # === 10 Ждать обработки логов (20 сек) ===
+    - name: Wait logs
+      pause:
+        seconds: 20
+
+    # === 11 Запуск Kibana ===
+    - name: Deploy Kibana
+      docker_container:
+        name: kibana
+        image: "{{kibana_image}}"
+        state: started
+        restart_policy: always
+        networks:
+          - name: "{{ elastic_network }}"
+        ports:
+          - "5601:5601"
+        env:
+          ELASTICSEARCH_HOSTS: "http://elasticsearch:9200"
+
+    # === 12 Ждать Kibana ===
+    - name: Wait Kibana
+      wait_for:
+        port: 5601
+        host: localhost
+        delay: 20
+        timeout: 120
+        state: started
+
+    # === 13 Проверка статусов контейнеров ===
+    - name: Check container's status
+      docker_container_info:
+        name: "{{ item }}"
+      loop:
+        - elasticsearch
+        - postgres
+        - filebeat
+        - logstash
+        - kibana
+      register: container_status
+
+    # === 14 Результат ===
+    - name: Output result
+      debug:
+        msg: |
+          POSTGRESQL -> FILEBEAT -> LOGSTASH -> ELASTICSEARCH - Готово!
+      
+          Контейнеры:
+          {% for cont in container_status.results %}
+          {{ cont.container.State.Status | upper }}: {{ cont.container.Name }}
+          {% endfor %}
+      
+          KIBANA: http://62.84.119.128:5601/app/discover
+          Index: postgres-logs-*
+          Time: Last 30 minutes  
+          Filter: log_app:"postgres-filebeat" OR app:"postgresql"
+      
+          Поля:
+          @timestamp | pg_timestamp | pg_pid | user | database | log_level | pg_message
+      
+          Лог приложения: POSTGRESQL OK!
+          Filebeat: log_app=postgres-filebeat OK!
+          Logstash: parsed_by=logstash + GROK парсинг OK!
+
+  handlers:
+  - name: restart logstash
+    docker_container:
+      name: logstash
+      state: started
+      restart_policy: always

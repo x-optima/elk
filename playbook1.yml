@@ -1,0 +1,353 @@
+#Запускаем ansible-playbook -i hosts.ini playbook1.yml --ask-vault-pass
+---
+- name: Стек ELK + NGINX + FILEBEAT
+  gather_facts: true
+  hosts: servers
+  vars:
+    ansible_ssh_user: yc-user
+    elasticsearch_version: "8.15.0"
+    kibana_version: "8.15.0"
+    logstash_version: "8.15.0"
+    filebeat_version: "8.15.0"
+    kibana_port: "5601"
+    nginx_port: "8080"
+    elasticsearch_host: "elasticsearch"
+  become: yes
+
+  pre_tasks:
+    - name: Проверка SSH
+      wait_for:
+        host: "{{ ansible_host | default(inventory_hostname) }}"
+        port: 22
+        delay: 5
+        timeout: 300
+        state: started
+        search_regex: OpenSSH
+
+  tasks:
+    # === Docker  ===
+    - name: Проверяем установлен ли Docker
+      stat:
+        path: /usr/bin/docker
+      register: docker_binary
+
+    - name: Docker deps (только если Docker нет)
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+      when: not docker_binary.stat.exists
+
+    - name: Docker GPG (только если Docker нет)
+      get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /tmp/docker.gpg
+      when: not docker_binary.stat.exists
+
+    - name: Docker GPG dearmor (только если Docker нет)
+      shell: gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg /tmp/docker.gpg
+      args:
+        creates: /usr/share/keyrings/docker-archive-keyring.gpg
+      when: not docker_binary.stat.exists
+
+    - name: Docker repo (только если Docker нет)
+      apt_repository:
+        repo: "deb [arch=amd64 signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+      when: not docker_binary.stat.exists
+
+    - name: Установка Docker
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+      when: not docker_binary.stat.exists
+
+    - name: Docker как служба
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Docker готов!
+      debug:
+        msg: "Docker уже установлен или успешно установлен!"
+      when: docker_binary.stat.exists or not docker_binary.stat.exists
+
+
+    # === Каталоги ===
+    - name: ES каталог данных
+      file:
+        path: /opt/elasticsearch/data
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: '0775'
+
+    - name: Nginx для логов
+      file:
+        path: /opt/nginx/logs
+        state: directory
+        owner: "101"
+        group: "101"
+        mode: '0755'
+
+    - name: Logstash каталог конфигов
+      file:
+        path: /opt/logstash/config
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: '0755'
+
+    - name: Filebeat каталог конфига
+      file:
+        path: /opt/filebeat/config
+        state: directory
+        owner: "1000"
+        group: "1000"
+        mode: '0755'
+
+    # === Sysctl ===
+    - name: ES sysctl
+      sysctl:
+        name: vm.max_map_count
+        value: "262144"
+        state: present
+        reload: yes
+
+    # === Elastic network ===
+    - name: Elastic network
+      docker_network:
+        name: elastic
+        state: present
+
+    # === 1. Elasticsearch ===
+    - name: Stop old ES
+      docker_container:
+        name: elasticsearch
+        state: absent
+      ignore_errors: yes
+
+    - name: Deploy ES 
+      docker_container:
+        name: elasticsearch
+        image: docker.elastic.co/elasticsearch/elasticsearch:{{ elasticsearch_version }}
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        ports:
+          - "9200:9200"
+        volumes:
+          - /opt/elasticsearch/data:/usr/share/elasticsearch/data:rw
+        env:
+          "discovery.type": "single-node"
+          "xpack.security.enabled": "false"
+          "ES_JAVA_OPTS": "-Xms1g -Xmx1g"
+        memory: 2g
+      register: es_result
+
+    - name: Wait ES port
+      wait_for:
+        port: 9200
+        host: localhost
+        delay: 30
+        timeout: 180
+        state: started
+    
+
+    # === 2. Nginx ===
+    - name: Stop old nginx
+      docker_container:
+        name: nginx
+        state: absent
+      ignore_errors: yes
+
+    - name: Deploy Nginx
+      docker_container:
+        name: nginx
+        image: nginx:alpine
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        ports:
+          - "{{ nginx_port }}:80"
+        volumes:
+          - /opt/nginx/logs:/var/log/nginx:delegated
+      
+    # === 3. LOGSTASH (Nginx logs → ES) ===
+    - name: Logstash config
+      copy:
+        content: |
+          input {
+            file {
+              path => "/var/log/nginx/access.log"
+              start_position => "beginning"
+              sincedb_path => "/dev/null"
+            }
+          }
+          filter {
+            grok {
+              match => { 
+                "message" => "%{IPORHOST:clientip} %{DATA:user} \[%{HTTPDATE:timestamp}\] \"%{WORD:verb} %{URIPATHPARAM:request} HTTP/%{NUMBER:httpversion}\" %{NUMBER:status_code} %{NUMBER:bytes_sent}"
+              }
+            }
+            date {
+              match => [ "timestamp", "dd/MMM/YYYY:HH:mm:ss Z" ]
+            }
+          }
+          output {
+            elasticsearch {
+              hosts => ["elasticsearch:9200"]
+              index => "nginx-logs-%{+YYYY.MM.dd}"
+            }
+            stdout { codec => rubydebug }  
+          }
+        dest: /opt/logstash/config/nginx.conf
+        owner: "1000"
+        group: "1000"
+        mode: '0644'                   
+
+    - name: Stop old logstash
+      docker_container:
+        name: logstash
+        state: absent
+      ignore_errors: yes
+
+    - name: Deploy Logstash
+      docker_container:
+        name: logstash
+        image: "docker.elastic.co/logstash/logstash:{{ logstash_version }}"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        volumes:
+          - /opt/nginx/logs:/var/log/nginx:ro          #Логи Nginx
+          - /opt/logstash/config/nginx.conf:/usr/share/logstash/pipeline/logstash.conf:ro
+        memory: 1g
+
+
+    # === 4. Kibana ===
+    - name: Stop old kibana
+      docker_container:
+        name: kibana
+        state: absent
+      ignore_errors: yes
+
+    - name: Deploy Kibana 
+      docker_container:
+        name: kibana
+        image: "docker.elastic.co/kibana/kibana:{{ kibana_version }}"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        ports:
+          - "5601:5601"
+        env:
+          ELASTICSEARCH_HOSTS: "http://elasticsearch:9200"
+          XPACK_SECURITY_ENABLED: "false"
+        memory: 1g
+
+    # === 5. FILEBEAT (Nginx logs → ES) ===
+    - name: Filebeat config 
+      copy:
+        content: |
+          filebeat.inputs:
+          - type: log                    #log вместо filestream
+            enabled: true
+            paths:
+              - /var/log/nginx/access.log
+            fields:
+              log_type: nginx-filebeat   #Метка для Kibana
+            fields_under_root: true
+            scan_frequency: 1s
+
+          output.elasticsearch: 
+            hosts: ["elasticsearch:9200"]
+            # Дефолтный индекс filebeat-8.15.0-*
+        dest: /opt/filebeat/config/filebeat.yml
+        mode: '0644'
+
+    - name: Filebeat видит NGINX логи
+      file:
+        path: /opt/nginx/logs
+        owner: "101"                   
+        group: "101"
+        mode: '0755'
+        recurse: yes
+
+    - name: Stop old filebeat
+      docker_container:
+        name: filebeat
+        state: absent
+      ignore_errors: yes
+
+    - name: Deploy Filebeat 
+      docker_container:
+        name: filebeat
+        image: "docker.elastic.co/beats/filebeat:{{ filebeat_version }}"
+        state: started
+        restart_policy: unless-stopped
+        networks:
+          - name: elastic
+        volumes:
+          - /opt/filebeat/config/filebeat.yml:/usr/share/filebeat/filebeat.yml:ro
+          - /opt/nginx/logs:/var/log/nginx:ro     
+        command: filebeat -e -strict.perms=false
+        memory: 512m
+        healthcheck:
+          test: ["CMD-SHELL", "filebeat test output"]
+          interval: 30s
+          timeout: 10s
+          retries: 3
+
+
+    # === Health checks ===
+    - name: Wait all services
+      wait_for:
+        port: "{{ item }}"
+        host: "{{ ansible_default_ipv4.address }}"
+      loop:
+        - 9200
+        - "{{ nginx_port }}"
+        - "{{ kibana_port }}"
+      delay: 10
+      timeout: 120
+
+    - name: Status check
+      shell: docker ps
+      register: status_result
+      changed_when: false
+
+
+    - name: Complete stack ready!
+      debug:
+        msg:
+          - "ELASTICSEARCH:9200"
+          - "NGINX:8080 → Logstash → nginx-logs-*"
+          - "FILEBEAT → system-logs-*"
+          - "LOGSTASH → nginx → ES"
+          - "KIBANA:5601"
+          - ""
+          - "{{ status_result.stdout_lines }}"
+          - ""
+          - "URLs:"
+          - " NGINX: http://{{ ansible_default_ipv4.address }}:8080"
+          - " KIBANA: http://{{ ansible_default_ipv4.address }}:5601"
+          - " ES API: http://{{ ansible_default_ipv4.address }}:9200/_cat/indices"
+          - ""
+          - " Kibana → Discover → nginx-logs-* или system-logs-*"
